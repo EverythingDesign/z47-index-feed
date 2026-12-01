@@ -40,6 +40,44 @@ class DueResetTests(unittest.TestCase):
                                ('2026-11-03', 'Constituent change'), ('2026-12-01', 'Monthly reset')])
 
 
+class ResetPriceTests(unittest.TestCase):
+    def check(self, day, price_date, closes):
+        cap_ledger.check_reset_prices(day, price_date, closes, feed.NSE_HOLIDAYS, feed.US_HOLIDAYS)
+
+    def test_every_stock_has_its_close_for_the_previous_session(self):
+        self.check('2026-12-01', '2026-11-30', {'NYKAA.NS': ['2026-11-27', '2026-11-30'], 'FRSH': ['2026-11-27', '2026-11-30']})
+
+    def test_a_stock_without_the_latest_close_stops_the_reset(self):
+        # 1 Dec 2026, 09:31 IST: Yahoo had no 30 Nov bar yet for 15 stocks, Nykaa among them.
+        with self.assertRaisesRegex(RuntimeError, r'no 2026-11-30 close for NYKAA\.NS yet \(last: 2026-11-27\)'):
+            self.check('2026-12-01', '2026-11-30', {'ETERNAL.NS': ['2026-11-27', '2026-11-30'], 'NYKAA.NS': ['2026-11-27']})
+
+    def test_a_stock_with_no_history_stops_the_reset(self):
+        # 2 Nov 2026: Yahoo returned only Zetwerk's live price.
+        with self.assertRaisesRegex(RuntimeError, r'no 2026-10-30 close for ZETWERK\.NS yet \(last: none\)'):
+            self.check('2026-11-02', '2026-10-30', {'ETERNAL.NS': ['2026-10-30'], 'ZETWERK.NS': []})
+
+    def test_a_missing_session_stops_the_reset(self):
+        # Most stocks without a 30 Nov bar: the calendar itself would skip 30 Nov.
+        with self.assertRaisesRegex(RuntimeError, r'Yahoo has no 2026-11-30 session yet'):
+            self.check('2026-12-01', '2026-11-27', {'NYKAA.NS': ['2026-11-27']})
+
+    def test_nse_holiday_before_the_reset(self):
+        # 24 Nov 2026 was an NSE holiday: a reset on 25 Nov is priced at 23 Nov.
+        self.check('2026-11-25', '2026-11-23', {'NYKAA.NS': ['2026-11-23'], 'FRSH': ['2026-11-23']})
+
+    def test_us_listing_on_a_us_holiday_uses_the_last_us_close(self):
+        # 26 Nov 2026 (Thanksgiving): NSE open, US shut.
+        self.check('2026-11-27', '2026-11-26', {'NYKAA.NS': ['2026-11-26'], 'FRSH': ['2026-11-24', '2026-11-25']})
+
+    def test_us_listing_without_the_latest_close_stops_the_reset(self):
+        with self.assertRaisesRegex(RuntimeError, r'no 2026-11-30 close for MMYT yet \(last: 2026-11-27\)'):
+            self.check('2026-12-01', '2026-11-30', {'NYKAA.NS': ['2026-11-30'], 'MMYT': ['2026-11-27']})
+
+    def test_a_stock_not_trading_yet_keeps_its_last_price(self):
+        self.check('2026-11-02', '2026-10-30', {'NYKAA.NS': ['2026-10-30'], 'ZETWERK.NS': ['2026-11-02', '2026-11-03']})
+
+
 class WalkTests(unittest.TestCase):
     def setUp(self):
         self.base, self.holdings = toy_base()
@@ -115,7 +153,7 @@ class LiveLedgerTests(unittest.TestCase):
 class BuildTests(unittest.TestCase):
     """Full offline builds across the 2 Nov monthly reset."""
 
-    def build(self, now, prices, n500_prev=None):
+    def build(self, now, prices, n500_prev=None, no_history=()):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
@@ -129,6 +167,8 @@ class BuildTests(unittest.TestCase):
         days = sorted(prices)
         fetched = {tk: ({'regularMarketPrice': prices[days[-1]].get(tk, 100.0), '_prev': 100.0},
                         [(d, prices[d].get(tk, 100.0)) for d in days]) for tk in holdings}
+        for tk in no_history:  # Yahoo sent only the live price
+            fetched[tk] = (fetched[tk][0], fetched[tk][1][-1:])
         fetched[feed.N500_YF] = ({'regularMarketPrice': 21500.0, '_prev': n500_prev},
                                  [(d, 21500.0) for d in days])
         fetched['INR=X'] = ({}, [(d, 90.0) for d in days])
@@ -169,6 +209,16 @@ class BuildTests(unittest.TestCase):
         october = next(m for m in monthly if m['month'] == '2026-10')
         self.assertEqual((october['status'], october['end_price_date']), ('complete', '2026-10-30'))
 
+    def test_reset_waits_for_a_stock_whose_history_is_missing(self):
+        prices = {'2026-10-23': {}, '2026-10-30': {'ZETWERK.NS': 163.0}, '2026-11-02': {'ZETWERK.NS': 159.0}}
+        with self.assertRaisesRegex(RuntimeError, r'no 2026-10-30 close for ZETWERK\.NS'):
+            self.build((2026, 11, 2, 9, 31), prices, n500_prev=21400.0, no_history=['ZETWERK.NS'])
+        self.assertEqual([e['effective_date'] for e in cap_ledger.load(self.dir / 'ledger.json')], ['2026-10-26'])
+        self.assertFalse((self.dir / 'out.json').exists())
+        # The next run gets the history and prices the reset at the real close.
+        _, ledger, _ = self.build((2026, 11, 2, 9, 46), prices, n500_prev=21400.0)
+        self.assertEqual(ledger[-1]['holdings']['ZETWERK.NS']['price'], 163.0)
+
     def test_reset_waits_when_today_is_a_holiday(self):
         prices = {'2026-10-23': {}, '2026-10-30': {'ETERNAL.NS': 130.0}, '2026-11-02': {'ETERNAL.NS': 130.0}}
         _, ledger, _ = self.build((2026, 11, 2, 16, 15), prices, n500_prev=21500.0)
@@ -181,7 +231,9 @@ class BuildTests(unittest.TestCase):
     def test_nse_holiday_is_not_a_session(self):
         # 10 Nov 2026 (Diwali Balipratipada): Yahoo dates a live quote on the holiday and the
         # US-listed names move, but NSE is shut, so the history must stop at 9 Nov.
-        prices = {'2026-10-23': {}, '2026-11-09': {'ETERNAL.NS': 105.0}, '2026-11-10': {'FRSH': 110.0}}
+        # 30 Oct and 2 Nov price the 2 Nov reset, which needs the previous session's closes.
+        prices = {'2026-10-23': {}, '2026-10-30': {}, '2026-11-02': {}, '2026-11-09': {'ETERNAL.NS': 105.0},
+                  '2026-11-10': {'FRSH': 110.0}}
         for now in ((2026, 11, 10, 14, 0), (2026, 11, 11, 7, 30)):
             out, _, rows = self.build(now, prices, n500_prev=21500.0)
             self.assertEqual(out['history'][-1]['date'], '2026-11-09')

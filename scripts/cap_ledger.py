@@ -11,6 +11,7 @@ provider revision can never move published history.
 """
 import json
 import math
+from datetime import date, timedelta
 
 from capped_index import capped_weights
 
@@ -107,6 +108,40 @@ def walk(base, calendar, due, prices_on, fx_on, holdings_for, deferred=()):
         values[day] = (level(entry, prices, fx, 'fs'), level(entry, prices, fx, 'ts'))
         prev = day
     return entry, new_resets, values
+
+
+def last_session(before, holidays):
+    """The last weekday before the ISO date `before` that is not in `holidays`."""
+    day = date.fromisoformat(before) - timedelta(days=1)
+    while day.weekday() >= 5 or day.isoformat() in holidays:
+        day -= timedelta(days=1)
+    return day.isoformat()
+
+
+def check_reset_prices(day, price_date, closes_by_ticker, nse_holidays, us_holidays):
+    """Stop the reset on `day` unless it is priced at the previous NSE session with every stock's
+    own close for it: the NSE close of `price_date`, or for a US listing the US close of that date
+    (of the last US session before it, on a US holiday).
+
+    closes_by_ticker: {ticker: dates of the daily closes Yahoo returned, without today's live price}.
+    Yahoo sometimes leaves out a stock's history or its latest bar, and the forward fill would freeze
+    an older price into the ledger for good (2 Nov 2026: Zetwerk at its 23 Oct close; 1 Dec 2026:
+    15 stocks at their 27 Nov close). A stock whose first close is after `price_date` was not
+    trading yet and keeps its previous price.
+    """
+    expected = last_session(day, nse_holidays)
+    if price_date < expected:
+        raise RuntimeError(f'Yahoo has no {expected} session yet (if NSE was shut, add it to NSE_HOLIDAYS); '
+                           f'the {day} reset waits for the next run; retaining last-good feed')
+    us_session = last_session((date.fromisoformat(price_date) + timedelta(days=1)).isoformat(), us_holidays)
+    for ticker, dates in sorted(closes_by_ticker.items()):
+        if dates and min(dates) > price_date:
+            continue
+        session = price_date if ticker.endswith('.NS') else us_session
+        if session not in dates:
+            last = max((d for d in dates if d <= price_date), default='none')
+            raise RuntimeError(f'Yahoo has no {session} close for {ticker} yet (last: {last}); '
+                               f'the {day} reset waits for the next run; retaining last-good feed')
 
 
 def due_resets(after, calendar, change_dates):

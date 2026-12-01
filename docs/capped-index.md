@@ -32,6 +32,17 @@ A monthly reset dated today is postponed while NIFTY 500's live price equals its
 previous close, which is what an NSE holiday looks like. The next run then applies the
 reset on the true first session of the month.
 
+A reset is also refused, and the run fails without writing anything, unless Yahoo's
+daily history has the previous NSE session (the last weekday not in `NSE_HOLIDAYS`) and
+every stock's close for it: the NSE close for NSE stocks, the US close of that date for
+MMYT and FRSH (of the last US session before it, using `US_HOLIDAYS`). Yahoo sometimes
+leaves out a stock's history or its latest bar, and the reset would freeze an older price
+for good: Zetwerk's 23 Oct close in the 2 Nov reset, and 15 stocks' 27 Nov closes in the
+1 Dec reset (both restated on 1 Dec 2026). The next run tries again, so on a reset day the
+feed can stay on the previous close until Yahoo has every bar. A stock that only started
+trading after the price date is exempt: it keeps its price from the previous reset. Both
+holiday lists need each new year's dates.
+
 ## Constituent change
 
 1. Edit `COMPANIES` and `SHARE_DATA` in `build_z47_json.py` (keep `scripts/build_z47_json.py` identical).

@@ -99,6 +99,13 @@ NSE_HOLIDAYS = frozenset({
     "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20",
     "2026-11-10", "2026-11-24", "2026-12-25",
 })
+# NASDAQ/NYSE full-day closures, for MMYT and FRSH at a cap reset (cap_ledger.check_reset_prices).
+US_HOLIDAYS = frozenset({
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
+    "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
+    "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+})
 
 # Capped-index resets (frozen prices, shares and units). History through the last
 # reset's price date is preserved; later sessions are valued from its units.
@@ -1049,11 +1056,19 @@ def main():
                        "fs": shares.get("fs"), "ts": shares.get("ts")}
         return out
 
+    deferred = () if traded_today else (today_iso,)
+    # A reset freezes its prices, so each must be a real close (see check_reset_prices).
+    closes = {tk: [d for d, _ in fetched.get(tk, ({}, []))[1] if d < today_iso] for tk in tickers + held}
+    for day in due:
+        if day not in deferred:
+            cap_ledger.check_reset_prices(day, max(d for d in calendar if d < day), closes,
+                                          NSE_HOLIDAYS, US_HOLIDAYS)
+
     entry, new_resets, values = cap_ledger.walk(
         base, calendar, due,
         lambda day: {tk: ff[tk].get(day) for tk in tickers + held},
         fx_by_day.get, holdings_for,
-        deferred=() if traded_today else (today_iso,))
+        deferred=deferred)
     sessions = [d for d in calendar if d > ANCHOR_DATE]
     if set(entry["holdings"]) != set(tickers):
         raise RuntimeError("COMPANIES differs from the cap ledger: add the constituent event "
