@@ -219,6 +219,13 @@ class BuildTests(unittest.TestCase):
         _, ledger, _ = self.build((2026, 11, 2, 9, 46), prices, n500_prev=21400.0)
         self.assertEqual(ledger[-1]['holdings']['ZETWERK.NS']['price'], 163.0)
 
+    def test_a_holding_with_no_history_since_the_reset_keeps_the_last_good_feed(self):
+        # Mid-month, no reset due: without the guard ZETWERK would sit at its reset price.
+        prices = {'2026-10-23': {}, '2026-10-26': {}, '2026-10-27': {'ZETWERK.NS': 120.0}}
+        with self.assertRaisesRegex(RuntimeError, r'No Yahoo close since the 2026-10-23 reset for ZETWERK\.NS'):
+            self.build((2026, 10, 27, 16, 15), prices, n500_prev=21400.0, no_history=['ZETWERK.NS'])
+        self.assertFalse((self.dir / 'out.json').exists())
+
     def test_reset_waits_when_today_is_a_holiday(self):
         prices = {'2026-10-23': {}, '2026-10-30': {'ETERNAL.NS': 130.0}, '2026-11-02': {'ETERNAL.NS': 130.0}}
         _, ledger, _ = self.build((2026, 11, 2, 16, 15), prices, n500_prev=21500.0)

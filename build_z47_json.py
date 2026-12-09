@@ -99,6 +99,15 @@ NSE_HOLIDAYS = frozenset({
     "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20",
     "2026-11-10", "2026-11-24", "2026-12-25",
 })
+
+
+def prev_nse_session(iso: str) -> str:
+    """The NSE session before `iso` (weekends and NSE_HOLIDAYS skipped)."""
+    d = datetime.fromisoformat(iso).date() - timedelta(days=1)
+    while d.weekday() >= 5 or d.isoformat() in NSE_HOLIDAYS:
+        d -= timedelta(days=1)
+    return d.isoformat()
+
 # NASDAQ/NYSE full-day closures, for MMYT and FRSH at a cap reset (cap_ledger.check_reset_prices).
 US_HOLIDAYS = frozenset({
     "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
@@ -406,6 +415,20 @@ def fetch_all_yf(symbols, period1, period2, asof_iso):
             mcap       = _fi_num(fi, "market_cap", "marketCap")
         except Exception:
             pass
+        # Yahoo answered for this name but sent no daily history (ZETWERK, 9 Dec 2026
+        # 15:30–16:15 IST, from both paths above): try the chart endpoint once more.
+        if not series and last_price is not None:
+            try:
+                series = [(d, c) for (d, c) in fetch_chart(sym, period1, period2)[1] if d < asof_iso]
+                prior_close = series[-1][1] if series else None
+            except Exception:
+                pass
+        # fast_info.previous_close is the previous day's LAST TRADE (its last hourly bar),
+        # not NSE's official close: OLAELEC 8 Dec 2026 was 31.27 vs an official 31.40, so
+        # 9 Dec showed +8.63% for an official +8.18%. The daily history's close for the
+        # previous session is the official one, so NSE names use it when history has it.
+        if sym.endswith(".NS") and series and series[-1][0] == prev_nse_session(asof_iso):
+            prev_close = prior_close
         if last_price is None:
             last_price = prior_close          # after-close fallback: history's close
         if prev_close is None:
@@ -992,14 +1015,20 @@ def main():
         tk = yf_ticker(c)
         meta, series = fetched.get(tk, ({}, []))
         live = table_live.get(c["ticker"], {})
-        # Prefer Screener/BSE (NSE) or StockAnalysis (MMYT/FRSH); else Yahoo.
+        # NSE price and day % come from Yahoo, as in the market-hours runs: after the close
+        # Yahoo carries NSE's official close, while Screener's page rounds to the rupee and
+        # its day change can lag the close (9 Dec 2026 16:16 IST: Info Edge +7.43% against an
+        # official +6.78%). Screener still values the table (mcap_mn_inr reads table_live).
+        if c["exchange"] == "NSE" and meta.get("regularMarketPrice") is not None:
+            live = {}
+        # Otherwise Screener/BSE (NSE) or StockAnalysis (MMYT/FRSH); else Yahoo.
         price = live.get("price")
         if price is None:
             price = meta.get("regularMarketPrice")
         if price is None and series:
             price = series[-1][1]
-        # Official previous close from fast_info (matches the source's day change).
-        # Fallback to the last daily close before today. (NOT meta.chartPreviousClose:
+        # Previous close from fetch_all_yf: NSE's official close from the daily history
+        # (fast_info otherwise). Fallback to the last daily close before today. (NOT meta.chartPreviousClose:
         # for a 2024-start range that's the pre-2024 close → the multi-year "+109%" day bug.)
         prev = meta.get("_prev")
         if prev is None and series:
@@ -1063,6 +1092,14 @@ def main():
         if day not in deferred:
             cap_ledger.check_reset_prices(day, max(d for d in calendar if d < day), closes,
                                           NSE_HOLIDAYS, US_HOLIDAYS)
+    # A holding with no Yahoo close since the last reset would sit at its reset price for every
+    # session since (ZETWERK, 9 Dec 2026 15:30–16:15 IST: held at its 30 Nov price for 1–8 Dec,
+    # so the index moved slightly and its 1M return went blank).
+    since_reset = set(d for d in calendar if ANCHOR_DATE < d < today_iso)
+    lost = [tk for tk in sorted(base["holdings"]) if since_reset and not since_reset & set(closes.get(tk, []))]
+    if lost:
+        raise RuntimeError(f"No Yahoo close since the {ANCHOR_DATE} reset for {', '.join(lost)}; "
+                           "retaining last-good feed")
 
     entry, new_resets, values = cap_ledger.walk(
         base, calendar, due,
@@ -1181,13 +1218,13 @@ def main():
             "last_cap_reset": {k: entry[k] for k in ("effective_date", "price_date", "convention")},
             "benchmark": "NIFTY 500",
             "constituents_priced": len(tickers),
-            "source": "Yahoo (index/history) + Screener/BSE (NSE live table) + StockAnalysis×FX (MMYT/FRSH)",
+            "source": "Yahoo (index/history, NSE price/day) + Screener/BSE (NSE mcap) + StockAnalysis×FX (MMYT/FRSH)",
             "data_source_of_truth": "GirishZ47/z47-dashboard methodology; 10% cap restated from 2026-06-17; 2026-10-26 Zetwerk/Turtlemint rebalance",
             "methodology_flags": [
                 "Each constituent is capped at 10% of the index on the first NSE session of every month and at every constituent change, priced at the previous session's close; weights drift between resets. History from 17 Jun 2026 is restated on this basis.",
                 "value_mcap is the uncapped total-market-cap series.",
                 "From 29 Sep 2026, US holdings are converted to INR using dated USD/INR; a value-neutral transition preserves earlier published history (legacy mixed-currency basis).",
-                "NSE table price/day/mcap from Screener (BSE fallback); NASDAQ live = StockAnalysis×USD/INR (Yahoo fallback).",
+                "NSE table price/day from Yahoo against NSE's official previous close (Screener fallback); NSE mcap from Screener (BSE fallback); NASDAQ live = StockAnalysis×USD/INR (Yahoo fallback).",
                 "Mkt Cap emitted as mcap_mn (₹ mn), mcap_cr (₹ cr), mcap_usd_mn (USD mn).",
             ],
         },
