@@ -1,5 +1,6 @@
 """Day % is measured against NSE's official previous close, not the previous day's last trade."""
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -76,6 +77,64 @@ class OfficialPrevCloseTests(unittest.TestCase):
     def test_us_names_keep_fast_info(self):
         meta, _ = self.fetch()["MMYT"]
         self.assertEqual(meta["_prev"], 52.10)
+
+
+class KeptClosesTests(unittest.TestCase):
+    # POLICYBZR, 10 Dec 2026 morning: Yahoo's history went 8 Dec → today with no 9 Dec, and
+    # fast_info.previous_close was 1222.60 against NSE's official 1230.00.
+    QUOTES = {"POLICYBZR.NS": dict(last_price=1223.90, previous_close=1222.60, market_cap=None)}
+    KEPT = {"POLICYBZR.NS": {"2026-12-08": 1198.60, "2026-12-09": 1230.00}}
+
+    def fetch(self, rows, quotes=None):
+        history = {"POLICYBZR.NS": rows, "MMYT": [("2026-12-09", 52.47)]}
+        quotes = dict(quotes or self.QUOTES, MMYT=dict(last_price=52.5, previous_close=52.47, market_cap=None))
+        with mock.patch.object(feed, "_yf", fake_yf(history, quotes)), \
+             mock.patch.object(feed, "fetch_chart", side_effect=RuntimeError("HTTP 429")):
+            return feed.fetch_all_yf(["POLICYBZR.NS", "MMYT"], 0, 0, "2026-12-10", self.KEPT)["POLICYBZR.NS"]
+
+    def test_a_session_yahoo_left_out_comes_from_the_kept_closes(self):
+        meta, series = self.fetch([("2026-12-08", 1198.60)])
+        self.assertEqual(series, [("2026-12-08", 1198.60), ("2026-12-09", 1230.00), ("2026-12-10", 1223.90)])
+        self.assertEqual(meta["_prev"], 1230.00)
+
+    def test_yahoo_bars_win_over_kept_closes(self):
+        meta, _ = self.fetch([("2026-12-08", 1198.60), ("2026-12-09", 1231.00)])
+        self.assertEqual(meta["_prev"], 1231.00)
+
+    def test_no_history_but_a_live_price_uses_the_kept_closes(self):
+        # ZETWERK, 10 Dec 2026 09:30 IST: no history from Yahoo, so the run stopped.
+        meta, series = self.fetch([])
+        self.assertEqual(series, [("2026-12-08", 1198.60), ("2026-12-09", 1230.00), ("2026-12-10", 1223.90)])
+        self.assertEqual(meta["_prev"], 1230.00)
+
+    def test_no_history_and_no_price_stays_unpriced(self):
+        meta, series = self.fetch([], {"POLICYBZR.NS": dict(last_price=None, previous_close=None, market_cap=None)})
+        self.assertEqual(series, [])
+        self.assertIsNone(meta["regularMarketPrice"])
+
+
+class UpdatedClosesTests(unittest.TestCase):
+    FETCHED = {
+        "OLAELEC.NS": ({}, [("2026-12-08", 31.40), ("2026-12-09", 33.97)]),
+        "MMYT": ({}, [("2026-12-08", 52.35), ("2026-12-09", 52.47)]),
+    }
+    KEPT = {"OLAELEC.NS": {"2026-12-04": 30.10, "2026-12-08": 31.38}}
+
+    def test_keeps_earlier_closes_and_yahoo_wins(self):
+        out = feed.updated_closes(self.KEPT, self.FETCHED, "2026-12-09", session_closed=False)
+        self.assertEqual(out, {"OLAELEC.NS": {"2026-12-04": 30.10, "2026-12-08": 31.40}, "MMYT": {"2026-12-08": 52.35}})
+
+    def test_after_the_close_keeps_todays_nse_close(self):
+        out = feed.updated_closes(self.KEPT, self.FETCHED, "2026-12-09", session_closed=True)
+        self.assertEqual(out["OLAELEC.NS"]["2026-12-09"], 33.97)
+        self.assertNotIn("2026-12-09", out["MMYT"])
+
+    def test_save_and_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "closes.json"
+            feed.save_closes(path, self.KEPT)
+            self.assertEqual(feed.load_closes(path), self.KEPT)
+        self.assertEqual(feed.load_closes(Path(tmp) / "closes.json"), {})
 
 
 if __name__ == "__main__":

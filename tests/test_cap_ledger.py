@@ -179,6 +179,7 @@ class BuildTests(unittest.TestCase):
                 return cls(*now, tzinfo=tz)
         with patch.multiple(feed, HIST_CSV=str(self.dir / 'history.csv'), OUT_JSON=str(self.dir / 'out.json'),
                             CAP_LEDGER=str(self.dir / 'ledger.json'), MONTHLY_JSON=str(self.dir / 'monthly.json'),
+                            CLOSES_JSON=str(self.dir / 'closes.json'),
                             EVENTS_JSON=str(self.dir / 'events.json'), USE_YF=True, datetime=Clock), \
              patch.object(feed, 'fetch_all_yf', return_value=fetched), \
              patch.object(feed, 'fetch_table_live', return_value={}), \
@@ -225,6 +226,16 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r'No Yahoo close since the 2026-10-23 reset for ZETWERK\.NS'):
             self.build((2026, 10, 27, 16, 15), prices, n500_prev=21400.0, no_history=['ZETWERK.NS'])
         self.assertFalse((self.dir / 'out.json').exists())
+
+    def test_the_run_keeps_each_close_and_todays_once_the_session_closes(self):
+        prices = {'2026-10-23': {}, '2026-10-26': {}, '2026-10-27': {'ZETWERK.NS': 120.0}}
+        self.build((2026, 10, 27, 11, 0), prices, n500_prev=21400.0)
+        kept = json.loads((self.dir / 'closes.json').read_text())
+        self.assertEqual(kept['ZETWERK.NS'], {'2026-10-23': 100.0, '2026-10-26': 100.0})
+        self.build((2026, 10, 27, 16, 15), prices, n500_prev=21400.0)
+        kept = json.loads((self.dir / 'closes.json').read_text())
+        self.assertEqual(kept['ZETWERK.NS'], {'2026-10-23': 100.0, '2026-10-26': 100.0, '2026-10-27': 120.0})
+        self.assertNotIn('2026-10-27', kept['MMYT'])
 
     def test_reset_waits_when_today_is_a_holiday(self):
         prices = {'2026-10-23': {}, '2026-10-30': {'ETERNAL.NS': 130.0}, '2026-11-02': {'ETERNAL.NS': 130.0}}

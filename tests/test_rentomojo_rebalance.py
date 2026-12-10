@@ -78,6 +78,7 @@ class RebalanceTests(unittest.TestCase):
                 return cls(2026, 9, 18, 16, 15, tzinfo=tz)
         with patch.multiple(feed, HIST_CSV=str(hist), OUT_JSON=str(out), CAP_LEDGER=str(ledger),
                             MONTHLY_JSON=str(Path(tmp.name) / 'monthly.json'),
+                            CLOSES_JSON=str(Path(tmp.name) / 'closes.json'),
                             EVENTS_JSON=str(Path(tmp.name) / 'events.json'), USE_YF=True, datetime=Clock), \
              patch.object(feed, 'fetch_all_yf', return_value=fetched), \
              patch.object(feed, 'fetch_table_live', return_value={}), \

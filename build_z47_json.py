@@ -120,6 +120,8 @@ US_HOLIDAYS = frozenset({
 # reset's price date is preserved; later sessions are valued from its units.
 CAP_LEDGER = os.path.join(ROOT, "data", "rebalances", "cap-ledger.json")
 MONTHLY_JSON = os.path.join(DATA_DIR, "monthly-takeaways.json")
+# Every daily close a run has seen, by Yahoo symbol: fills sessions Yahoo's history leaves out.
+CLOSES_JSON = os.path.join(ROOT, "data", "closes.json")
 
 # ── Constituents (26 Oct 2026 rebalance: Zetwerk replaces Turtlemint) ────────
 # Counts: Consumer 21 | Fintech 11 | SaaS/AI 8 | B2B 7 = 47
@@ -344,7 +346,42 @@ def session_asof(now):
     return d.date().isoformat()
 
 
-def fetch_all_yf(symbols, period1, period2, asof_iso):
+def load_closes(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_closes(path, closes):
+    """One symbol per line, closes to 4 decimals."""
+    with open(path, "w") as f:
+        f.write("{\n" + ",\n".join(
+            f"{json.dumps(sym)}: {json.dumps({d: round(c, 4) for d, c in closes[sym].items()}, separators=(',', ':'))}"
+            for sym in sorted(closes)) + "\n}\n")
+
+
+def fill_gaps(series, kept, before):
+    """`series` plus the kept closes for sessions it leaves out, before `before`; Yahoo's bars win."""
+    have = {d for d, _ in series}
+    return sorted(series + [(d, c) for d, c in kept.items() if d < before and d not in have])
+
+
+def updated_closes(kept, fetched, today_iso, session_closed):
+    """`kept` plus every daily close this run fetched, before `today_iso`. Once the session has
+    closed, NSE names also keep today's close (Yahoo's history may not carry it tomorrow)."""
+    out = {sym: dict(v) for sym, v in kept.items()}
+    for sym, (_, series) in fetched.items():
+        closes = out.setdefault(sym, {})
+        closes.update((d, c) for d, c in series if d < today_iso)
+        if session_closed and sym.endswith(".NS") and series and series[-1][0] == today_iso:
+            closes[today_iso] = series[-1][1]
+        out[sym] = dict(sorted(closes.items()))
+    return out
+
+
+def fetch_all_yf(symbols, period1, period2, asof_iso, kept=None):
     """Fetch history + live snapshot for every symbol via yfinance.
 
     Returns {symbol: (meta, series)} matching fetch_chart()'s shape so the whole
@@ -423,6 +460,13 @@ def fetch_all_yf(symbols, period1, period2, asof_iso):
                 prior_close = series[-1][1] if series else None
             except Exception:
                 pass
+        # Yahoo's history can also leave out single sessions (10 Dec 2026 morning: 9 Dec for 18
+        # of 45 NSE names, so their day % fell back to fast_info and the index carried their
+        # 8 Dec prices into 9 Dec). Fill those from the closes earlier runs kept, if Yahoo
+        # priced the name at all this run.
+        if series or last_price is not None:
+            series = fill_gaps(series, (kept or {}).get(sym, {}), asof_iso)
+            prior_close = series[-1][1] if series else None
         # fast_info.previous_close is the previous day's LAST TRADE (its last hourly bar),
         # not NSE's official close: OLAELEC 8 Dec 2026 was 31.27 vs an official 31.40, so
         # 9 Dec showed +8.63% for an official +8.18%. The daily history's close for the
@@ -917,12 +961,13 @@ def main():
     symbols = tickers + held + [N500_YF, "INR=X"]
     fetched: dict[str, tuple] = {}
     errors: list[str] = []
+    kept = load_closes(CLOSES_JSON)
 
     # Preferred: yfinance (authenticated session — works from any IP).
     if USE_YF:
         try:
             print("  fetching via yfinance (cookie+crumb session)…", file=sys.stderr)
-            fetched = fetch_all_yf(symbols, period1, period2, today_iso)
+            fetched = fetch_all_yf(symbols, period1, period2, today_iso, kept)
         except Exception as e:  # noqa: BLE001
             print(f"  [warn] yfinance path failed ({e}); falling back to urllib",
                   file=sys.stderr)
@@ -1269,6 +1314,9 @@ def main():
         if new_resets:
             cap_ledger.save(CAP_LEDGER, ledger + new_resets)
             print("  cap reset: " + ", ".join(e["effective_date"] for e in new_resets))
+        # session_asof() dates a holiday's quotes to the holiday; keep no close for it.
+        session_closed = not market_open and today_iso not in NSE_HOLIDAYS
+        save_closes(CLOSES_JSON, updated_closes(kept, fetched, today_iso, session_closed))
 
     # ── Console summary ─────────────────────────────────────────────────────
     _dp = out['index']['daily_pct']
