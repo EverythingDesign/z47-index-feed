@@ -29,6 +29,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        # The branch tip when the job starts, not the commit the run was triggered on: a run queued behind
+        # another one would otherwise miss that run's data commits and conflict with them when it pushes.
+        with:
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -59,6 +63,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}  # Branch tip, as in refresh-index.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
